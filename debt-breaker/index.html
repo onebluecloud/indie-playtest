@@ -1,0 +1,2295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Debt Breaker · 碎债清零局</title>
+<style>
+
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+  body { background: #22150e; color: #fef3c7; font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif; overflow-x: hidden; }
+  .canvas-stage { width: 100%; max-width: 840px; margin: 0 auto; padding: 4px; }
+  #game-canvas { width: 100%; height: auto; aspect-ratio: 840 / 500; display: block; background: #2c1b12; border: 3px solid #1c1917; border-radius: 10px; cursor: pointer; touch-action: none; }
+
+</style>
+</head>
+<body>
+<div class="canvas-stage">
+  <canvas id="game-canvas" width="840" height="500"></canvas>
+</div>
+<script>
+(() => {
+
+// --- Inlined Module: index.mjs ---
+/**
+ * Orca Game OS 跨端零耦合平台抽象层（PlatformAdapter · v1.1 红队加固版）
+ *
+ * 1. 局内标准 5 步漏斗（严禁首局伪造次留！）：
+ *    `game_enter` -> `first_round_start` -> `milestone_1_clear` -> `milestone_2_clear` -> `slice_clear`
+ * 2. 跨日真实次留事件 `day1_retain`：
+ *    仅在 `boot(nowMs)` 检测到距离首次启动已跨越 20h~72h 窗口时真实上报！
+ * 3. 兼容 Web / CrazyGames / Steam / 微信小游戏（wx.getStorageSync 降级）四端环境。
+ */
+const IN_SESSION_FUNNEL_STEPS = [
+  "game_enter",
+  "first_round_start",
+  "milestone_1_clear",
+  "milestone_2_clear",
+  "slice_clear",
+];
+const ALL_VALID_EVENTS = [...IN_SESSION_FUNNEL_STEPS, "day1_retain"];
+function createPlatformAdapter(options = {}) {
+  const gameId = options.gameId || "orca-game";
+  const smokeFreeAds = options.smokeFreeAds !== false;
+  const memStore = new Map();
+  const funnelLog = [];
+  const seenSteps = new Set();
+
+  const globalObj = typeof globalThis !== "undefined" ? globalThis : {};
+  globalObj.__GAME_OS_FUNNEL__ = funnelLog;
+
+  const storage = {
+    get(key, fallback = null) {
+      const fullKey = `${gameId}:${key}`;
+      try {
+        if (typeof wx !== "undefined" && typeof wx.getStorageSync === "function") {
+          const val = wx.getStorageSync(fullKey);
+          return val !== "" && val !== undefined ? JSON.parse(val) : fallback;
+        }
+        if (typeof localStorage !== "undefined") {
+          const raw = localStorage.getItem(fullKey);
+          return raw !== null ? JSON.parse(raw) : fallback;
+        }
+      } catch (_) {}
+      return memStore.has(fullKey) ? memStore.get(fullKey) : fallback;
+    },
+    set(key, value) {
+      const fullKey = `${gameId}:${key}`;
+      memStore.set(fullKey, value);
+      try {
+        const serialized = JSON.stringify(value);
+        if (typeof wx !== "undefined" && typeof wx.setStorageSync === "function") {
+          wx.setStorageSync(fullKey, serialized);
+          return;
+        }
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(fullKey, serialized);
+        }
+      } catch (_) {}
+    },
+  };
+
+  const analytics = {
+    trackFunnel(step, payload = {}) {
+      if (!ALL_VALID_EVENTS.includes(step)) {
+        throw new Error(`非法漏斗事件名: ${step}`);
+      }
+      if (seenSteps.has(step)) {
+        return null;
+      }
+      const entry = {
+        step,
+        ts: Date.now(),
+        payload,
+      };
+      seenSteps.add(step);
+      funnelLog.push(entry);
+
+      try {
+        if (globalObj.CrazyGames?.SDK?.game) {
+          if (step === "first_round_start") globalObj.CrazyGames.SDK.game.gameplayStart();
+          if (step === "milestone_1_clear" || step === "slice_clear") {
+            globalObj.CrazyGames.SDK.game.happytime();
+          }
+        }
+      } catch (_) {}
+      return entry;
+    },
+    getFunnelLog() {
+      return funnelLog.slice();
+    },
+  };
+
+  function checkRetention(nowMs = Date.now()) {
+    const firstBoot = storage.get("first_boot_ms", null);
+    if (firstBoot === null) {
+      storage.set("first_boot_ms", nowMs);
+      return false;
+    }
+    const elapsedHours = (nowMs - Number(firstBoot)) / 3600000;
+    if (elapsedHours >= 20 && elapsedHours <= 72) {
+      if (!storage.get("d1_reported", false)) {
+        storage.set("d1_reported", true);
+        analytics.trackFunnel("day1_retain", { elapsedHours: Number(elapsedHours.toFixed(1)) });
+        return true;
+      }
+    }
+    return Boolean(storage.get("d1_reported", false));
+  }
+
+  function boot(nowMs = Date.now()) {
+    analytics.trackFunnel("game_enter");
+    checkRetention(nowMs);
+  }
+
+  // Expose retention verification hook solely for headless QA reload test
+  globalObj.__GAME_OS_VERIFY_RETENTION__ = (simulatedNowMs) => checkRetention(simulatedNowMs);
+
+  const ads = {
+    async showRewarded(placement = "boost") {
+      try {
+        if (!smokeFreeAds && globalObj.CrazyGames?.SDK?.ad) {
+          return await new Promise((resolve) => {
+            globalObj.CrazyGames.SDK.ad.requestAd("rewarded", {
+              adFinished: () => resolve({ rewarded: true, source: "crazygames", placement }),
+              adError: () => resolve({ rewarded: false, source: "crazygames_err", placement }),
+              adStarted: () => {},
+            });
+          });
+        }
+      } catch (_) {}
+      return { rewarded: true, source: "smoke_free_grant", placement };
+    },
+  };
+
+  const dictionaries = options.dictionaries || { en: {}, zh: {} };
+  let currentLang = options.defaultLang || "en";
+
+  const i18n = {
+    getLang: () => currentLang,
+    setLang: (lang) => {
+      if (dictionaries[lang]) currentLang = lang;
+      return currentLang;
+    },
+    t: (key, vars = {}) => {
+      const table = dictionaries[currentLang] || dictionaries.en || {};
+      let str = table[key] ?? dictionaries.en?.[key] ?? key;
+      for (const [k, v] of Object.entries(vars)) {
+        str = str.replaceAll(`{${k}}`, String(v));
+      }
+      return str;
+    },
+  };
+
+  return { gameId, boot, checkRetention, storage, analytics, ads, i18n };
+}
+
+
+
+// --- Inlined Module: juice.mjs ---
+/**
+ * Orca Game OS 程序化视听多巴胺手感母件（juice.mjs · 零外部音频文件 · 零 <audio> 标签）
+ *
+ * 1. 五声音阶递增合成器（WebAudio Oscillator + Gain，100% 兼容 Orca 聊天窗内嵌预览、CrazyGames 与 Steam）；
+ * 2. 顿帧（Hitstop）与阻尼微震屏（Screen Shake）控制器；
+ * 3. 暴击飘字与几何粒子喷射池。
+ */
+
+const PENTATONIC_RATIOS = [1.0, 1.125, 1.25, 1.5, 1.667, 2.0, 2.25, 2.5];
+function createJuiceEngine() {
+  let audioCtx = null;
+  let comboIndex = 0;
+  let lastSoundAt = 0;
+  let shakeMag = 0;
+  let hitstopRemaining = 0;
+  const particles = [];
+  const popups = [];
+
+  function ensureAudio() {
+    if (typeof window === "undefined") return null;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!audioCtx) {
+      try {
+        audioCtx = new Ctx();
+      } catch (_) {
+        return null;
+      }
+    }
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  }
+
+  function playPickup(baseHz = 360) {
+    const nowMs = Date.now();
+    comboIndex = nowMs - lastSoundAt < 900 ? Math.min(comboIndex + 1, PENTATONIC_RATIOS.length - 1) : 0;
+    lastSoundAt = nowMs;
+
+    const ctx = ensureAudio();
+    if (!ctx) return;
+    const t0 = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "triangle";
+    const freq = baseHz * PENTATONIC_RATIOS[comboIndex];
+    osc.frequency.setValueAtTime(freq, t0);
+    osc.frequency.exponentialRampToValueAtTime(freq * 1.28, t0 + 0.075);
+    gain.gain.setValueAtTime(0.14, t0);
+    gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.085);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.09);
+  }
+
+  function playUpgrade() {
+    const ctx = ensureAudio();
+    if (!ctx) return;
+    const notes = [440, 554.37, 659.25, 880];
+    notes.forEach((hz, idx) => {
+      const t0 = ctx.currentTime + idx * 0.045;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(hz, t0);
+      gain.gain.setValueAtTime(0.16, t0);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.16);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.17);
+    });
+  }
+
+  function triggerShake(magnitude = 4, hitstopSec = 0.025) {
+    shakeMag = Math.max(shakeMag, magnitude);
+    hitstopRemaining = Math.max(hitstopRemaining, hitstopSec);
+  }
+
+  function spawnBurst(x, y, color = "#38bdf8", count = 10) {
+    for (let i = 0; i < count; i++) {
+      const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5;
+      const speed = 55 + Math.random() * 110;
+      particles.push({
+        x,
+        y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        size: 2.5 + Math.random() * 3.5,
+        life: 0.42 + Math.random() * 0.2,
+        maxLife: 0.62,
+        color,
+      });
+    }
+  }
+
+  function spawnPopup(x, y, text, color = "#fde047") {
+    popups.push({ x, y, text, color, life: 0.75, maxLife: 0.75 });
+  }
+
+  function step(dt) {
+    if (hitstopRemaining > 0) {
+      hitstopRemaining = Math.max(0, hitstopRemaining - dt);
+      return { pausedByHitstop: true, offsetX: 0, offsetY: 0 };
+    }
+    shakeMag *= Math.pow(0.0015, dt);
+    if (shakeMag < 0.2) shakeMag = 0;
+    const offsetX = shakeMag ? (Math.random() * 2 - 1) * shakeMag : 0;
+    const offsetY = shakeMag ? (Math.random() * 2 - 1) * shakeMag : 0;
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        particles.splice(i, 1);
+      } else {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy += 180 * dt;
+      }
+    }
+    for (let i = popups.length - 1; i >= 0; i--) {
+      const pop = popups[i];
+      pop.life -= dt;
+      if (pop.life <= 0) popups.splice(i, 1);
+      else pop.y -= 34 * dt;
+    }
+    return { pausedByHitstop: false, offsetX, offsetY };
+  }
+
+  function render(ctx) {
+    for (const p of particles) {
+      ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    }
+    for (const pop of popups) {
+      ctx.globalAlpha = Math.max(0, pop.life / pop.maxLife);
+      ctx.fillStyle = pop.color;
+      ctx.font = "700 14px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(pop.text, pop.x, pop.y);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  return { playPickup, playUpgrade, triggerShake, spawnBurst, spawnPopup, step, render };
+}
+
+
+/* __ECONOMY_TRUTH_START__ */ const TRUTH = {"game_id": "debt-breaker", "track": "short_incremental", "title_en": "Debt Breaker", "title_zh": "碎债清零局", "elevator_pitch_en": "Broke at your rickety apartment desk: swing hammers and frying pans to smash clay stash jars, runaway alarm clocks, and diamond safes before wrist stamina runs out, beat the 3-bowl shuffle when collectors knock, and buy out the landlord's building!", "candidate_titles": ["Debt Breaker · 霓虹激光碎核风", "Debt Breaker · 街机像素重锤风", "Debt Breaker · 桌面碎纸爆钞风"], "currency_name": "Cash", "base_click_yield": 3.8, "desk_config": {"base_stamina_swings": 18, "rounds_per_bill": 2, "ring_legacy_mult": 1.35, "bill_paid_mult": 1.12}, "bill_waves": [{"wave": 1, "act": 1, "name_en": "Overdue Rent Notice", "name_zh": "第1单：房东催租单", "quota": 380, "due_round": 2}, {"wave": 2, "act": 1, "name_en": "Power Cut Warning", "name_zh": "第2单：断水断电通知", "quota": 4200, "due_round": 4}, {"wave": 3, "act": 1, "name_en": "Big Wang Loan Shark", "name_zh": "第3单：老王高利贷", "quota": 46000, "due_round": 6}, {"wave": 4, "act": 1, "name_en": "Apartment Lease Buyout", "name_zh": "第4单：赎回出租屋押金", "quota": 950000, "due_round": 8}, {"wave": 5, "act": 2, "name_en": "Property Penalty Surge", "name_zh": "第5单：天价物业滞纳金", "quota": 2800000, "due_round": 11}, {"wave": 6, "act": 2, "name_en": "Collector Final Subpoena", "name_zh": "第6单：催收公司律师函", "quota": 8500000, "due_round": 14}, {"wave": 7, "act": 2, "name_en": "Bank Foreclosure Seal", "name_zh": "第7单：银行查封最后通牒", "quota": 22000000, "due_round": 17}, {"wave": 8, "act": 3, "name_en": "Underground Syndicate Tab", "name_zh": "第8单：黑市典当行总账", "quota": 44000000, "due_round": 20}, {"wave": 9, "act": 3, "name_en": "Tower Mortgage Clearance", "name_zh": "第9单：商业大厦按揭清零", "quota": 66000000, "due_round": 23}, {"wave": 10, "act": 3, "name_en": "Buy Landlord's Entire Building!", "name_zh": "终局第10单：全款买下房东整栋楼", "quota": 88000000, "due_round": 26}], "upgrades": [{"id": "iced_coffee", "name_en": "Iced Americano", "name_zh": "猛灌冰美式", "desc_zh": "挥锤手速飙升 · 按住左键自动连砸不费手", "desc_en": "Faster Swings + Hold Mouse to Auto-Smash", "icon": "☕", "base_cost": 95, "cost_growth": 1.6, "click_add": 3.5, "auto_add": 4.5, "global_mult": 1.0}, {"id": "grip_dumbbell", "name_en": "Wrist Gripper", "name_zh": "狂练握力器", "desc_zh": "手腕耐力+5锤 · 单锤碎罐爆钱更多", "desc_en": "+5 Stamina Swings & Harder Hits", "icon": "💪", "base_cost": 185, "cost_growth": 1.64, "click_add": 4.2, "auto_add": 12.0, "global_mult": 1.0}, {"id": "sledge_head", "name_en": "Octagon Sledge", "name_zh": "扩径大铁锤", "desc_zh": "锤头落点暴涨 · 轻松一锤三响拿连击奖", "desc_en": "Huge Smash Area · Multismash Bonus", "icon": "🔨", "base_cost": 460, "cost_growth": 1.68, "click_add": 7.5, "auto_add": 24.0, "global_mult": 1.0}, {"id": "car_battery", "name_en": "Wired Car Battery", "name_zh": "锤头绑电瓶", "desc_zh": "每锤劈出高压闪电链，电碎满桌乱跑的闹钟", "desc_en": "Every Swing Zaps Chain Lightning", "icon": "⚡", "base_cost": 1250, "cost_growth": 1.74, "click_add": 13.0, "auto_add": 62.0, "global_mult": 1.0}, {"id": "ceiling_brick", "name_en": "Falling Roof Bricks", "name_zh": "房顶漏雨掉砖头", "desc_zh": "破屋顶自动往下砸红砖，歇手时也哗哗爆钱", "desc_en": "Auto-Drops Bricks From Leaky Ceiling", "icon": "🧱", "base_cost": 3200, "cost_growth": 1.82, "click_add": 0.0, "auto_add": 135.0, "global_mult": 1.2}, {"id": "gold_paint", "name_en": "Lucky Gold Lacquer", "name_zh": "祖传招财金漆", "desc_zh": "滚出密码箱/玉白菜/钻石柜 · 全收益×1.22", "desc_en": "Spawns Jade & Diamond Safes · x1.22", "icon": "💼", "base_cost": 8800, "cost_growth": 1.94, "click_add": 20.0, "auto_add": 240.0, "global_mult": 1.22}, {"id": "desk_vacuum", "name_en": "Shop-Vac Coin Sucker", "name_zh": "改装吸尘器吸钱", "desc_zh": "全桌硬币钞票自动狂吸进兜 · 全收益×1.25", "desc_en": "Full-Desk Auto Coin Vacuum · x1.25", "icon": "🧲", "base_cost": 26000, "cost_growth": 1.98, "click_add": 45.0, "auto_add": 520.0, "global_mult": 1.25}, {"id": "chandelier_rain", "name_en": "Collapsing Chandelier", "name_zh": "危房吊灯陨石雨", "desc_zh": "天花板周期塌落水晶吊灯全桌清场 · ×1.32", "desc_en": "Periodic Full-Desk Chandelier Crash · x1.32", "icon": "☄️", "base_cost": 78000, "cost_growth": 2.05, "click_add": 95.0, "auto_add": 1250.0, "global_mult": 1.32}], "milestones": {"milestone_1": 380, "milestone_2": 7500, "slice_clear": 950000, "full_clear": 88000000}, "target_bounds": {"first_upgrade_sec": [6, 36], "min_phase_shifts_in_180s": 3, "slice_clear_sec": [95, 260]}}; /* __ECONOMY_TRUTH_END__ */
+
+const W = 840;
+const H = 500;
+const DESK = { x: 16, y: 58, w: 808, h: 382 };
+
+const platform = createPlatformAdapter({ gameId: TRUTH.game_id });
+const juice = createJuiceEngine();
+
+// --- Procedural WebAudio: Ceramic Shatter / Wood Thock / Frying Pan Clang / Coin Clink ---
+let ac = null;
+let noiseBuf = null;
+let muted = false;
+let coinScaleIdx = 0;
+let lastCoinSoundMs = 0;
+const PENTATONIC = [587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.5, 1567.98];
+
+function ensureAudio() {
+  if (muted) return null;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  if (!ac) {
+    try {
+      ac = new Ctx();
+      noiseBuf = ac.createBuffer(1, Math.floor(ac.sampleRate * 0.22), ac.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ac.sampleRate * 0.045));
+      }
+    } catch (_) {
+      return null;
+    }
+  }
+  if (ac.state === "suspended") ac.resume().catch(() => {});
+  return ac;
+}
+
+function playWoodThud(heavy = false) {
+  const ctxA = ensureAudio();
+  if (!ctxA) return;
+  const t = ctxA.currentTime;
+  const osc = ctxA.createOscillator();
+  const g = ctxA.createGain();
+  osc.type = "sine";
+  osc.frequency.setValueAtTime(heavy ? 148 : 116, t);
+  osc.frequency.exponentialRampToValueAtTime(42, t + 0.085);
+  g.gain.setValueAtTime(heavy ? 0.26 : 0.16, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.095);
+  osc.connect(g);
+  g.connect(ctxA.destination);
+  osc.start(t);
+  osc.stop(t + 0.1);
+}
+
+function playPanClang() {
+  const ctxA = ensureAudio();
+  if (!ctxA) return;
+  const t = ctxA.currentTime;
+  [540, 815, 1290].forEach((hz, i) => {
+    const o = ctxA.createOscillator();
+    const g = ctxA.createGain();
+    o.type = i === 1 ? "square" : "triangle";
+    o.frequency.setValueAtTime(hz, t);
+    o.frequency.exponentialRampToValueAtTime(hz * 0.94, t + 0.19);
+    g.gain.setValueAtTime(i === 1 ? 0.07 : 0.13, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+    o.connect(g);
+    g.connect(ctxA.destination);
+    o.start(t);
+    o.stop(t + 0.21);
+  });
+}
+
+function playCeramicSmash(comboCount = 1, hammerStyle = "sledge") {
+  const ctxA = ensureAudio();
+  if (!ctxA) return;
+  if (hammerStyle === "pan") playPanClang();
+  else playWoodThud(comboCount >= 2 || hammerStyle === "pick");
+
+  const t = ctxA.currentTime;
+  if (noiseBuf) {
+    const src = ctxA.createBufferSource();
+    src.buffer = noiseBuf;
+    const bp = ctxA.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.setValueAtTime(2950 + Math.random() * 900, t);
+    bp.Q.setValueAtTime(1.8, t);
+    const ng = ctxA.createGain();
+    ng.gain.setValueAtTime(0.24, t);
+    ng.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+    src.connect(bp);
+    bp.connect(ng);
+    ng.connect(ctxA.destination);
+    src.start(t);
+  }
+
+  [1390, 1910, 2490].forEach((f, idx) => {
+    const o = ctxA.createOscillator();
+    const g = ctxA.createGain();
+    o.type = "triangle";
+    o.frequency.setValueAtTime(f * (1 + (comboCount - 1) * 0.08), t + idx * 0.018);
+    g.gain.setValueAtTime(0.1, t + idx * 0.018);
+    g.gain.exponentialRampToValueAtTime(0.001, t + idx * 0.018 + 0.075);
+    o.connect(g);
+    g.connect(ctxA.destination);
+    o.start(t + idx * 0.018);
+    o.stop(t + idx * 0.018 + 0.08);
+  });
+}
+
+function playCoinClink() {
+  const now = Date.now();
+  if (now - lastCoinSoundMs < 30) return;
+  coinScaleIdx = now - lastCoinSoundMs < 600 ? Math.min(coinScaleIdx + 1, PENTATONIC.length - 1) : 0;
+  lastCoinSoundMs = now;
+  const ctxA = ensureAudio();
+  if (!ctxA) return;
+  const t = ctxA.currentTime;
+  const o = ctxA.createOscillator();
+  const g = ctxA.createGain();
+  o.type = "sine";
+  const hz = PENTATONIC[coinScaleIdx] * 1.5;
+  o.frequency.setValueAtTime(hz, t);
+  o.frequency.setValueAtTime(hz * 1.25, t + 0.025);
+  g.gain.setValueAtTime(0.11, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.085);
+  o.connect(g);
+  g.connect(ctxA.destination);
+  o.start(t);
+  o.stop(t + 0.09);
+}
+
+// --- Persistent Full-Run State (3-Act, 10-Bill, 20-30 Min MVP!) ---
+const saved = platform.storage.get("save_v5_mvp", null);
+let lang = saved?.lang || "zh";
+muted = Boolean(saved?.muted || false);
+let wallet = Number(saved?.wallet || 0);
+let totalEarned = Number(saved?.totalEarned || 0);
+let ringMult = Number(saved?.ringMult || 1.0);
+let goldRings = Number(saved?.goldRings || 0);
+let roundNo = Number(saved?.roundNo || 1);
+let waveIdx = Number(saved?.waveIdx || 0);
+let hammerType = saved?.hammerType || "sledge"; // "sledge" | "pick" | "pan"
+let activeLoanDebt = Number(saved?.activeLoanDebt || 0); // Big Wang emergency loan!
+let totalSwingsAllTime = Number(saved?.totalSwingsAllTime || 0);
+let totalHitsAllTime = Number(saved?.totalHitsAllTime || 0);
+let elapsedPlaySec = Number(saved?.elapsedPlaySec || 0);
+let sliceClearSec = saved?.sliceClearSec ?? null;
+let fullClearSec = saved?.fullClearSec ?? null;
+let sliceToastShown = Boolean(saved?.sliceToastShown || false);
+let fullVictoryDismissed = Boolean(saved?.fullVictoryDismissed || false);
+let runSeed = Number(saved?.runSeed || (10000 + Math.floor(Math.random() * 89999)));
+
+const counts = {};
+for (const u of TRUTH.upgrades) {
+  counts[u.id] = Number(saved?.counts?.[u.id] || 0);
+}
+
+let scene = "DESK"; // "DESK" | "SHOP" | "SHUFFLE"
+let shopPage = 0; // 0 (Upgrades 1-6) | 1 (Late Upgrades 7-8 + Hammers + Big Wang Loan)
+let interacted = totalEarned > 0;
+let roundHits = 0;
+let roundSwings = 0;
+let roundEarned = 0;
+const maxStamina = () => Number(TRUTH.desk_config?.base_stamina_swings ?? 18) + (counts.grip_dumbbell || 0) * 5 + goldRings * 3;
+let stamina = maxStamina();
+let tiredFreezeTimer = 0;
+
+let pointer = { x: 400, y: 265, inside: true, down: false };
+let hammerSwingAnim = 0;
+let swingCooldown = 0;
+let autoBrickTimer = 0;
+let chandelierTimer = 0;
+let chandelierFlash = 0;
+let toastMsg = "";
+let toastTimer = 0;
+
+const props = [];
+const shards = [];
+const deskMarks = [];
+const coins = [];
+const zaps = [];
+const fallingBricks = [];
+
+let bowls = [
+  { id: 0, slot: 0, x: 245, targetX: 245, hasBean: false, lifted: 0 },
+  { id: 1, slot: 1, x: 420, targetX: 420, hasBean: true, lifted: 0 },
+  { id: 2, slot: 2, x: 595, targetX: 595, hasBean: false, lifted: 0 },
+];
+let shufflePhase = "IDLE";
+let shuffleTimer = 0;
+let swapsRemaining = 0;
+let shuffleResultText = "";
+
+function persistState() {
+  platform.storage.set("save_v5_mvp", {
+    lang,
+    muted,
+    wallet,
+    totalEarned,
+    ringMult,
+    goldRings,
+    roundNo,
+    waveIdx,
+    hammerType,
+    activeLoanDebt,
+    totalSwingsAllTime,
+    totalHitsAllTime,
+    elapsedPlaySec,
+    sliceClearSec,
+    fullClearSec,
+    sliceToastShown,
+    fullVictoryDismissed,
+    runSeed,
+    counts,
+  });
+}
+
+function fmt(n) {
+  const v = Math.floor(Math.max(0, n));
+  if (v >= 1000000) return "$" + (v / 1000000).toFixed(2) + "M";
+  if (v >= 10000) return "$" + (v / 1000).toFixed(1) + "K";
+  return "$" + v.toLocaleString();
+}
+
+function showToast(zh, en, sec = 2.8) {
+  toastMsg = lang === "zh" ? zh : en;
+  toastTimer = sec;
+}
+
+function costOf(u) {
+  return Math.round(u.base_cost * Math.pow(u.cost_growth, counts[u.id] || 0));
+}
+
+function currentBillQuota() {
+  const bills = TRUTH.bill_waves || [];
+  const cur = bills[Math.min(waveIdx, bills.length - 1)];
+  if (!cur) return TRUTH.milestones.full_clear;
+  return Math.round(cur.quota + activeLoanDebt);
+}
+
+function calcStats() {
+  let swingVal = Number(TRUTH.base_click_yield ?? 3.8);
+  let autoVal = 0;
+  let mult = ringMult;
+  for (const u of TRUTH.upgrades) {
+    const lv = counts[u.id] || 0;
+    if (lv > 0) {
+      swingVal += Number(u.click_add || 0) * lv;
+      autoVal += Number(u.auto_add || 0) * lv;
+      if (u.global_mult > 1) mult *= Math.pow(u.global_mult, lv);
+    }
+  }
+  const baseR = 30 + (counts.sledge_head || 0) * 10;
+  const radMult = hammerType === "pan" ? 1.42 : hammerType === "pick" ? 0.75 : 1.0;
+  return {
+    coinVal: (swingVal + autoVal * 0.16) * mult,
+    autoDps: autoVal * mult,
+    hammerRadius: baseR * radMult,
+    swingInterval: Math.max(0.11, 0.29 - (counts.iced_coffee || 0) * 0.032),
+    zapCount: (counts.car_battery || 0) > 0 ? 2 + (counts.car_battery || 0) : 0,
+    brickLv: counts.ceiling_brick || 0,
+    luckLv: counts.gold_paint || 0,
+    vacLv: counts.desk_vacuum || 0,
+    chandLv: counts.chandelier_rain || 0,
+  };
+}
+
+function netEarned() {
+  return Math.max(0, totalEarned - activeLoanDebt);
+}
+
+function checkMilestones() {
+  const net = netEarned();
+  if (net >= TRUTH.milestones.milestone_1) {
+    platform.analytics.trackFunnel("milestone_1_clear", { totalEarned: Math.round(net) });
+  }
+  if (net >= TRUTH.milestones.milestone_2) {
+    platform.analytics.trackFunnel("milestone_2_clear", { totalEarned: Math.round(net) });
+  }
+  if (net >= TRUTH.milestones.slice_clear) {
+    if (sliceClearSec === null) sliceClearSec = Math.max(1, Math.round(elapsedPlaySec));
+    platform.analytics.trackFunnel("slice_clear", {
+      totalEarned: Math.round(net),
+      clearSec: sliceClearSec,
+    });
+    if (!sliceToastShown) {
+      sliceToastShown = true;
+      showToast(
+        "🏅 第 1 幕达成：成功保住出租屋！已解锁【平底锅/破甲镐】与第 2~3 幕买楼总账！",
+        "🏅 ACT I CLEAR! Unlocked Frying Pan / Pickaxe & Act II-III Building Buyout!",
+        4.2
+      );
+    }
+  }
+  if (net >= TRUTH.milestones.full_clear && fullClearSec === null && waveIdx >= (TRUTH.bill_waves?.length || 10)) {
+    fullClearSec = Math.max(1, Math.round(elapsedPlaySec));
+  }
+}
+
+// 6 Grounded Tabletop Targets across Acts I -> III (ZERO piggy banks!)
+function spawnDeskProp(forceKind = null) {
+  if (props.length >= 16 && !forceKind) return;
+  const st = calcStats();
+  let kind = forceKind;
+  if (!kind) {
+    const r = Math.random();
+    const luck = st.luckLv * 0.035;
+    if (waveIdx >= 7 && r > 0.90 - luck * 0.5) kind = "diamond_safe"; // Act III Boss Safe (4 HP)
+    else if (waveIdx >= 4 && r > 0.85 - luck * 0.6) kind = "jade"; // Act II Jade Cabbage (3 HP)
+    else if (r > 0.91 - luck) kind = "briefcase"; // Black-market briefcase (2 HP)
+    else if (r > 0.76 - luck * 0.4) kind = "tv"; // Old CRT TV (2 HP)
+    else if (r > 0.52) kind = "clock"; // Legged runaway alarm clock!
+    else kind = "jar"; // Terracotta stash jar
+  }
+
+  const hp = kind === "diamond_safe" ? 4 : kind === "jade" ? 3 : kind === "tv" || kind === "briefcase" ? 2 : 1;
+  const rad = kind === "diamond_safe" ? 28 : kind === "jade" ? 23 : kind === "tv" ? 24 : kind === "briefcase" ? 25 : kind === "clock" ? 18 : 20;
+
+  let x = DESK.x + 60;
+  let y = DESK.y + 68;
+  for (let attempt = 0; attempt < 18; attempt++) {
+    const cx = DESK.x + 56 + Math.random() * (DESK.w - 112);
+    const cy = DESK.y + 56 + Math.random() * (DESK.h - 118);
+    if (cx + rad > 588 && cy - rad < 206) continue;
+    const crowded = props.some((o) => Math.hypot(cx - o.x, cy - o.y) < rad + o.r + 14);
+    x = cx;
+    y = cy;
+    if (!crowded) break;
+  }
+
+  const actSpeedMult = waveIdx >= 4 ? 1.25 : 1.0;
+  const spd = (kind === "clock" ? 90 + Math.random() * 35 : kind === "briefcase" ? 24 : 12) * actSpeedMult;
+  const a = Math.random() * Math.PI * 2;
+
+  props.push({
+    x,
+    y,
+    vx: kind === "jar" ? 0 : Math.cos(a) * spd,
+    vy: kind === "jar" ? 0 : Math.sin(a) * spd,
+    r: rad,
+    hp,
+    maxHp: hp,
+    kind,
+    wobble: Math.random() * 6.28,
+    cracked: false,
+    flash: 0,
+  });
+}
+
+function scatterShards(x, y, col, count = 6) {
+  for (let i = 0; i < count; i++) {
+    if (shards.length >= 55) shards.shift();
+    const a = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5;
+    const spd = 45 + Math.random() * 95;
+    shards.push({
+      x,
+      y,
+      vx: Math.cos(a) * spd,
+      vy: Math.sin(a) * spd,
+      rot: Math.random() * 3.14,
+      size: 5 + Math.random() * 5,
+      col,
+      life: 1.35,
+    });
+  }
+}
+
+function scatterLoot(x, y, count, valEach, isPaperBill = false) {
+  for (let i = 0; i < count; i++) {
+    if (coins.length >= 165) {
+      const oldest = coins.shift();
+      wallet += oldest.val;
+      totalEarned += oldest.val;
+      roundEarned += oldest.val;
+      continue;
+    }
+    const a = Math.random() * Math.PI * 2;
+    const spd = 45 + Math.random() * 130;
+    coins.push({
+      x,
+      y,
+      vx: Math.cos(a) * spd,
+      vy: Math.sin(a) * spd,
+      z: 10 + Math.random() * 14,
+      vz: 95 + Math.random() * 85,
+      val: valEach * (0.85 + Math.random() * 0.3),
+      bill: isPaperBill || i % 4 === 0,
+    });
+  }
+}
+
+function hitProp(idx, multiBonus = 1.0, dmg = 1, silent = false) {
+  const p = props[idx];
+  if (!p) return;
+  const st = calcStats();
+  p.hp -= dmg;
+  p.flash = 1.0;
+  p.cracked = true;
+
+  if (p.hp <= 0) {
+    const px = p.x, py = p.y, pk = p.kind;
+    props.splice(idx, 1);
+
+    if (pk === "diamond_safe") {
+      scatterShards(px, py, "#38bdf8", 10);
+      scatterLoot(px, py, 24, st.coinVal * 2.6 * multiBonus, true);
+      if (!silent) {
+        juice.spawnPopup(px, py - 24, "💎 镶钻金库大爆仓！", "#fde047");
+        juice.triggerShake(8.0, 0.035);
+      }
+    } else if (pk === "jade") {
+      scatterShards(px, py, "#10b981", 8);
+      scatterLoot(px, py, 16, st.coinVal * 1.9 * multiBonus, true);
+      if (!silent) {
+        juice.spawnPopup(px, py - 20, "🥬 传家玉白菜碎成金海！", "#6ee7b7");
+        juice.triggerShake(6.0, 0.025);
+      }
+    } else if (pk === "briefcase") {
+      scatterShards(px, py, "#1c1917", 7);
+      scatterLoot(px, py, 14, st.coinVal * 1.45 * multiBonus, true);
+      if (!silent) {
+        juice.spawnPopup(px, py - 20, "💼 黑市密码箱爆金！", "#fde047");
+        juice.triggerShake(5.8, 0.025);
+      }
+    } else if (pk === "tv") {
+      scatterShards(px, py, "#38bdf8", 8);
+      scatterLoot(px, py, 9, st.coinVal * 1.2 * multiBonus, true);
+      if (!silent) {
+        juice.spawnPopup(px, py - 18, "📺 彩电炸出私房钱！", "#4ade80");
+      }
+    } else if (pk === "clock") {
+      scatterShards(px, py, "#0284c7", 6);
+      scatterLoot(px, py, 7, st.coinVal * 1.15 * multiBonus, false);
+      if (!silent) {
+        juice.spawnPopup(px, py - 16, "⏰ 拍扁逃跑闹钟！", "#7dd3fc");
+      }
+    } else {
+      scatterShards(px, py, "#c2410c", 6);
+      scatterLoot(px, py, 5, st.coinVal * 0.92 * multiBonus, false);
+    }
+  } else if (!silent) {
+    playWoodThud(true);
+    juice.spawnPopup(p.x, p.y - 16, `🔨 还剩 ${p.hp} 锤破壳！`, "#fde68a");
+  }
+}
+
+function swingHammerAt(hx, hy, silent = false) {
+  if (scene !== "DESK" || tiredFreezeTimer > 0 || stamina <= 0) return;
+  interacted = true;
+  platform.analytics.trackFunnel("first_round_start");
+
+  const st = calcStats();
+  hammerSwingAnim = 1.0;
+  swingCooldown = st.swingInterval;
+  stamina = Math.max(0, stamina - 1);
+  roundSwings += 1;
+  totalSwingsAllTime += 1;
+
+  const isCritPick = hammerType === "pick" && Math.random() < 0.50;
+  const dmg = hammerType === "pick" ? 2 : 1;
+  const pickMult = isCritPick ? 2.6 : hammerType === "pan" ? 0.88 : 1.0;
+
+  const hitIndices = [];
+  for (let i = props.length - 1; i >= 0; i--) {
+    const p = props[i];
+    if (Math.hypot(p.x - hx, p.y - hy) <= p.r + st.hammerRadius) {
+      hitIndices.push(i);
+    }
+  }
+
+  if (hitIndices.length > 0) {
+    roundHits += 1;
+    totalHitsAllTime += 1;
+    const multiCount = hitIndices.length;
+    const multiMult = (multiCount >= 3 ? 1.75 : multiCount === 2 ? 1.3 : 1.0) * pickMult;
+
+    if (!silent) {
+      playCeramicSmash(multiCount, hammerType);
+      juice.triggerShake(2.6 + multiCount * 1.4, 0.018);
+      if (isCritPick) {
+        juice.spawnPopup(hx, hy - 30, "🎯 破甲暴击 ×2.6!", "#f43f5e");
+      } else if (multiCount >= 3) {
+        juice.spawnPopup(hx, hy - 28, `💥 一锤${multiCount}响! ×1.75`, "#fde047");
+      }
+    }
+
+    for (const idx of hitIndices) {
+      hitProp(idx, multiMult, dmg, silent);
+    }
+
+    if (st.zapCount > 0 && props.length > 0) {
+      const zapTargets = Math.min(props.length, st.zapCount);
+      let prev = { x: hx, y: hy };
+      for (let z = zapTargets - 1; z >= 0; z--) {
+        const tp = props[z];
+        if (!tp) continue;
+        if (!silent) zaps.push({ x1: prev.x, y1: prev.y, x2: tp.x, y2: tp.y, life: 0.2 });
+        prev = { x: tp.x, y: tp.y };
+        hitProp(z, 1.1, 1, silent);
+      }
+    }
+  } else {
+    if (!silent) {
+      if (hammerType === "pan") playPanClang();
+      else playWoodThud(false);
+      juice.triggerShake(1.5, 0.008);
+      if (deskMarks.length >= 12) deskMarks.shift();
+      deskMarks.push({ x: hx, y: hy, life: 2.8 });
+      juice.spawnPopup(hx, hy - 14, lang === "zh" ? "💢 砸空！白费1格手劲" : "💢 WHIFF!", "#fca5a5");
+    }
+  }
+
+  while (props.length < 10 + Math.min(5, st.luckLv)) {
+    spawnDeskProp();
+  }
+
+  if (stamina <= 0) {
+    tiredFreezeTimer = 0.95;
+    if (roundSwings >= 6 && roundHits === roundSwings) {
+      const perfectBonus = Math.max(45, roundEarned * 0.35);
+      wallet += perfectBonus;
+      totalEarned += perfectBonus;
+      roundEarned += perfectBonus;
+      checkMilestones();
+      showToast(
+        `🎯 百发百中无落空！完美手活奖 +${fmt(perfectBonus)}！`,
+        `🎯 100% HIT RATE BONUS +${fmt(perfectBonus)}!`,
+        3.2
+      );
+    } else {
+      showToast(
+        "🥵 手腕酸麻！先把满桌钱扫进兜里歇口气！",
+        "🥵 Hand Tired! Sweeping Coins & Resting!",
+        2.3
+      );
+    }
+  }
+}
+
+function finishRoundIntoShopOrBill() {
+  if (scene !== "DESK") return;
+  tiredFreezeTimer = 0;
+  pointer.down = false;
+  juice.step(5.0);
+  for (const c of coins) {
+    wallet += c.val;
+    totalEarned += c.val;
+    roundEarned += c.val;
+  }
+  coins.length = 0;
+  checkMilestones();
+
+  const bills = TRUTH.bill_waves || [];
+  const curBill = bills[waveIdx];
+  const reqQuota = currentBillQuota();
+
+  if (curBill && roundNo >= curBill.due_round) {
+    if (totalEarned >= reqQuota) {
+      ringMult *= Number(TRUTH.desk_config?.bill_paid_mult ?? 1.12);
+      activeLoanDebt = 0;
+      waveIdx += 1;
+      checkMilestones();
+      if (!muted) juice.playUpgrade();
+      showToast(
+        `🧾【${curBill.name_zh}】盖章结清！身价倍率永久 ×1.12！`,
+        `🧾 [${curBill.name_en}] PAID! Multiplier x1.12!`,
+        3.5
+      );
+      scene = "SHOP";
+    } else {
+      startThreeBowlShuffle();
+    }
+  } else {
+    scene = "SHOP";
+  }
+  roundNo += 1;
+  persistState();
+}
+
+function startThreeBowlShuffle() {
+  scene = "SHUFFLE";
+  const slotXs = [245, 420, 595];
+  bowls = [0, 1, 2].map((i) => ({
+    id: i,
+    slot: i,
+    x: slotXs[i],
+    targetX: slotXs[i],
+    hasBean: i === 1,
+    lifted: i === 1 ? 1.0 : 0.0,
+  }));
+  shufflePhase = "REVEAL";
+  shuffleTimer = 1.0;
+  swapsRemaining = 5 + Math.min(3, Math.floor(waveIdx / 3));
+  shuffleResultText = "";
+}
+
+function stepShuffle(dt) {
+  const slotXs = [245, 420, 595];
+  for (const b of bowls) {
+    b.x += (b.targetX - b.x) * Math.min(1, dt * 16);
+    if (shufflePhase === "MIXING" || shufflePhase === "PICK") {
+      b.lifted += (0 - b.lifted) * Math.min(1, dt * 12);
+    }
+  }
+
+  if (shufflePhase === "REVEAL") {
+    shuffleTimer -= dt;
+    if (shuffleTimer <= 0) {
+      shufflePhase = "MIXING";
+      shuffleTimer = 0.26;
+    }
+  } else if (shufflePhase === "MIXING") {
+    shuffleTimer -= dt;
+    if (shuffleTimer <= 0) {
+      if (swapsRemaining > 0) {
+        swapsRemaining -= 1;
+        const a = Math.floor(Math.random() * 3);
+        const b = (a + 1 + Math.floor(Math.random() * 2)) % 3;
+        const tmp = bowls[a].slot;
+        bowls[a].slot = bowls[b].slot;
+        bowls[b].slot = tmp;
+        bowls[a].targetX = slotXs[bowls[a].slot];
+        bowls[b].targetX = slotXs[bowls[b].slot];
+        playWoodThud(false);
+        shuffleTimer = 0.28;
+      } else {
+        shufflePhase = "PICK";
+      }
+    }
+  } else if (shufflePhase === "RESULT") {
+    shuffleTimer -= dt;
+    for (const b of bowls) {
+      if (b.hasBean) b.lifted += (1 - b.lifted) * Math.min(1, dt * 10);
+    }
+    if (shuffleTimer <= 0) scene = "SHOP";
+  }
+}
+
+function pickShuffleBowl(bowlObj) {
+  if (shufflePhase !== "PICK") return;
+  bowlObj.lifted = 1.0;
+  shufflePhase = "RESULT";
+  shuffleTimer = 1.3;
+
+  const bills = TRUTH.bill_waves || [];
+  const curBill = bills[waveIdx];
+  const reqQuota = currentBillQuota();
+
+  if (bowlObj.hasBean && curBill) {
+    const winCash = Math.max(150, wallet * 1.15);
+    wallet += winCash;
+    totalEarned += winCash;
+    checkMilestones();
+    ringMult *= 1.16;
+    if (totalEarned >= reqQuota) {
+      activeLoanDebt = 0;
+      waveIdx += 1;
+      checkMilestones();
+      shuffleResultText = lang === "zh"
+        ? `🎉 眼力绝了！抓出金豆狂赢 ${fmt(winCash)}，当场结清催缴单！`
+        : `🎉 SHARP EYES! Won ${fmt(winCash)} & Paid the Bill!`;
+    } else {
+      roundNo = Math.max(1, curBill.due_round - 1);
+      shuffleResultText = lang === "zh"
+        ? `🎉 抓出金豆翻倍 (+${fmt(winCash)})！房东宽限 2 轮且身价 ×1.16！`
+        : `🎉 FOUND GOLD BEAN (+${fmt(winCash)})! Deadline Extended + x1.16!`;
+    }
+    if (!muted) juice.playUpgrade();
+    juice.triggerShake(6.0, 0.03);
+  } else {
+    goBankruptAndBuyGoldRing();
+  }
+  persistState();
+}
+
+function goBankruptAndBuyGoldRing() {
+  goldRings += 1;
+  ringMult *= Number(TRUTH.desk_config?.ring_legacy_mult ?? 1.35);
+  activeLoanDebt = 0;
+  const bills = TRUTH.bill_waves || [];
+  const curBill = bills[waveIdx];
+  if (curBill) roundNo = Math.max(1, curBill.due_round - 1);
+  if (!muted) juice.playUpgrade();
+  juice.triggerShake(7.5, 0.035);
+  const jewelryName = goldRings === 1 ? "暴发户大金戒" : goldRings === 2 ? "纯金劳力士" : "传家翡翠扳指";
+  shuffleResultText = lang === "zh"
+    ? `💍 破产清算戴上【${jewelryName}】(金饰×${goldRings})：永久收益 ×${ringMult.toFixed(2)} + 耐力暴涨！`
+    : `💍 Bankrupt Legacy: Equipped Gold Jewelry #${goldRings} (x${ringMult.toFixed(2)} Yield)!`;
+  showToast(shuffleResultText, shuffleResultText, 4.0);
+  if (scene === "SHUFFLE") {
+    shufflePhase = "RESULT";
+    shuffleTimer = 1.25;
+  } else {
+    scene = "SHOP";
+  }
+  persistState();
+}
+
+function takeBigWangLoan() {
+  if (activeLoanDebt > 0) {
+    showToast("⚠️ 老王：上笔高利贷还没还清，想赖账？！", "⚠️ Pay off current Big Wang loan first!", 2.4);
+    return;
+  }
+  const grant = Math.max(280, Math.round(wallet * 0.65 + currentBillQuota() * 0.18));
+  wallet += grant;
+  totalEarned += grant;
+  activeLoanDebt = Math.round(grant * 1.35);
+  checkMilestones();
+  if (!muted) juice.playUpgrade();
+  showToast(
+    `💸 老王拍来救命钱 +${fmt(grant)}！（本期账单附加利息 +${fmt(activeLoanDebt)}）`,
+    `💸 Big Wang Loan +${fmt(grant)}! (+${fmt(activeLoanDebt)} added to bill)`,
+    3.4
+  );
+  persistState();
+}
+
+function startNextDeskRound() {
+  scene = "DESK";
+  stamina = maxStamina();
+  tiredFreezeTimer = 0;
+  roundHits = 0;
+  roundSwings = 0;
+  roundEarned = 0;
+  props.length = 0;
+  shards.length = 0;
+  deskMarks.length = 0;
+  fallingBricks.length = 0;
+  for (let i = 0; i < 11; i++) spawnDeskProp();
+  persistState();
+}
+
+function buyDeskUpgrade(u, silent = false) {
+  const c = costOf(u);
+  if (wallet < c) return false;
+  interacted = true;
+  platform.analytics.trackFunnel("first_round_start");
+  wallet -= c;
+  counts[u.id] = (counts[u.id] || 0) + 1;
+  if (!silent && !muted) {
+    juice.playUpgrade();
+    juice.triggerShake(4.0, 0.02);
+  }
+  persistState();
+  return true;
+}
+
+// --- Hitboxes (840x500 logical coordinates) ---
+const MUTE_BTN = { x: 698, y: 11, w: 44, h: 32 };
+const LANG_BTN = { x: 748, y: 11, w: 76, h: 32 };
+const REST_EARLY_BTN = { x: 566, y: 11, w: 126, h: 32 };
+const SHOP_TAB_0 = { x: 42, y: 70, w: 220, h: 34 };
+const SHOP_TAB_1 = { x: 272, y: 70, w: 260, h: 34 };
+const LOAN_BTN = { x: 544, y: 70, w: 254, h: 34 };
+const NEXT_ROUND_BTN = { x: 265, y: 426, w: 310, h: 52 };
+const BANKRUPT_DIRECT_BTN = { x: 295, y: 416, w: 250, h: 44 };
+const VICTORY_CONT_BTN = { x: 215, y: 344, w: 195, h: 44 };
+const NEW_GAME_BTN = { x: 430, y: 344, w: 195, h: 44 };
+
+const HAMMER_BTNS = [
+  { id: "sledge", nameZh: "🔨 均衡铁锤", nameEn: "🔨 Sledge", descZh: "标准顺手", x: 42, y: 278, w: 244, h: 96 },
+  { id: "pick", nameZh: "🎯 破甲尖镐", nameEn: "🎯 Crit Pick", descZh: "2倍破壳·50%爆×2.6", x: 298, y: 278, w: 244, h: 96 },
+  { id: "pan", nameZh: "🍳 超宽平底锅", nameEn: "🍳 Frying Pan", descZh: "面积+42%·哐当拍一片", x: 554, y: 278, w: 244, h: 96 },
+];
+
+function getShopCardsForPage(page) {
+  const slice = page === 0 ? TRUTH.upgrades.slice(0, 6) : TRUTH.upgrades.slice(6, 8);
+  return slice.map((u, idx) => ({
+    u,
+    x: 42 + (idx % 3) * 256,
+    y: 116 + Math.floor(idx / 3) * 144,
+    w: 244,
+    h: 130,
+  }));
+}
+
+const canvas = globalThis.__WX_MAIN_CANVAS__ || document.getElementById("game-canvas");
+const ctx = canvas.getContext("2d");
+
+function syncDpr() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+syncDpr();
+window.addEventListener("resize", syncDpr);
+
+function toCoords(e) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * W,
+    y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * H,
+  };
+}
+
+function inRect(pt, r) {
+  return pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h;
+}
+
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+}
+
+canvas.addEventListener("pointermove", (e) => {
+  const pt = toCoords(e);
+  pointer.x = pt.x;
+  pointer.y = pt.y;
+  pointer.inside = true;
+});
+
+canvas.addEventListener("pointerdown", (e) => {
+  const pt = toCoords(e);
+  pointer.x = pt.x;
+  pointer.y = pt.y;
+  pointer.inside = true;
+  pointer.down = true;
+  ensureAudio();
+
+  if (inRect(pt, MUTE_BTN)) {
+    muted = !muted;
+    if (muted && ac && ac.state === "running") ac.suspend().catch(() => {});
+    persistState();
+    return;
+  }
+  if (inRect(pt, LANG_BTN)) {
+    lang = lang === "zh" ? "en" : "zh";
+    persistState();
+    return;
+  }
+
+  const fullWon = netEarned() >= TRUTH.milestones.full_clear && waveIdx >= (TRUTH.bill_waves?.length || 10);
+  if (fullWon && !fullVictoryDismissed) {
+    if (inRect(pt, VICTORY_CONT_BTN)) {
+      fullVictoryDismissed = true;
+      persistState();
+      return;
+    }
+    if (inRect(pt, NEW_GAME_BTN)) {
+      wallet = 0;
+      totalEarned = 0;
+      ringMult = 1.0;
+      goldRings = 0;
+      roundNo = 1;
+      waveIdx = 0;
+      activeLoanDebt = 0;
+      fullClearSec = null;
+      sliceToastShown = false;
+      fullVictoryDismissed = false;
+      TRUTH.upgrades.forEach((u) => { counts[u.id] = 0; });
+      startNextDeskRound();
+      return;
+    }
+    // Block modal click-through to underlying desk/shop!
+    return;
+  }
+
+  if (scene === "DESK") {
+    if (tiredFreezeTimer <= 0 && inRect(pt, REST_EARLY_BTN)) {
+      finishRoundIntoShopOrBill();
+      return;
+    }
+    if (inRect(pt, DESK)) {
+      swingHammerAt(pt.x, pt.y, false);
+    }
+  } else if (scene === "SHOP") {
+    if (inRect(pt, SHOP_TAB_0)) { shopPage = 0; return; }
+    if (inRect(pt, SHOP_TAB_1)) { shopPage = 1; return; }
+    if (inRect(pt, LOAN_BTN)) { takeBigWangLoan(); return; }
+    if (inRect(pt, NEXT_ROUND_BTN)) { startNextDeskRound(); return; }
+
+    for (const card of getShopCardsForPage(shopPage)) {
+      if (inRect(pt, card)) {
+        buyDeskUpgrade(card.u, false);
+        return;
+      }
+    }
+    if (shopPage === 1) {
+      for (const hb of HAMMER_BTNS) {
+        if (inRect(pt, hb)) {
+          hammerType = hb.id;
+          if (hb.id === "pan") playPanClang();
+          else playWoodThud(true);
+          persistState();
+          return;
+        }
+      }
+    }
+  } else if (scene === "SHUFFLE") {
+    if (shufflePhase !== "RESULT" && inRect(pt, BANKRUPT_DIRECT_BTN)) {
+      goBankruptAndBuyGoldRing();
+      return;
+    }
+    if (shufflePhase === "PICK") {
+      for (const b of bowls) {
+        if (Math.hypot(pt.x - b.x, pt.y - 268) <= 64) {
+          pickShuffleBowl(b);
+          return;
+        }
+      }
+    }
+  }
+});
+
+window.addEventListener("pointerup", () => { pointer.down = false; });
+canvas.addEventListener("pointerleave", () => { pointer.down = false; });
+canvas.addEventListener("pointercancel", () => { pointer.down = false; });
+window.addEventListener("blur", () => { pointer.down = false; });
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && scene === "SHOP") {
+    e.preventDefault();
+    startNextDeskRound();
+  }
+});
+
+startNextDeskRound();
+
+function stepDesk(dt) {
+  const st = calcStats();
+  if (interacted) elapsedPlaySec += dt;
+
+  hammerSwingAnim = Math.max(0, hammerSwingAnim - dt * 6.5);
+  swingCooldown = Math.max(0, swingCooldown - dt);
+  chandelierFlash = Math.max(0, chandelierFlash - dt * 2.8);
+
+  if (pointer.down && (counts.iced_coffee || 0) > 0 && swingCooldown <= 0 && tiredFreezeTimer <= 0 && inRect(pointer, DESK)) {
+    swingHammerAt(pointer.x, pointer.y, false);
+  }
+
+  if (tiredFreezeTimer > 0) {
+    tiredFreezeTimer -= dt;
+    if (tiredFreezeTimer <= 0) {
+      finishRoundIntoShopOrBill();
+      return;
+    }
+  }
+
+  // Leaky Roof Falling Bricks
+  if (st.brickLv > 0 && tiredFreezeTimer <= 0 && props.length > 0) {
+    autoBrickTimer += dt;
+    if (autoBrickTimer >= Math.max(0.28, 1.2 - st.brickLv * 0.13)) {
+      autoBrickTimer = 0;
+      const tIdx = Math.floor(Math.random() * props.length);
+      const tp = props[tIdx];
+      fallingBricks.push({ x: tp.x, y: tp.y - 120, life: 0.24 });
+      playCeramicSmash(1, "sledge");
+      hitProp(tIdx, 1.0, 1, false);
+      while (props.length < 10) spawnDeskProp();
+    }
+  }
+
+  // Late-game Collapsing Crystal Chandelier Crash!
+  if (st.chandLv > 0 && tiredFreezeTimer <= 0 && props.length > 0) {
+    chandelierTimer += dt;
+    if (chandelierTimer >= Math.max(0.9, 2.2 - st.chandLv * 0.18)) {
+      chandelierTimer = 0;
+      chandelierFlash = 0.85;
+      playCeramicSmash(3, "pan");
+      juice.triggerShake(7.0, 0.03);
+      for (let i = Math.min(props.length - 1, 5); i >= 0; i--) {
+        hitProp(i, 1.35, 2, false);
+      }
+      while (props.length < 11) spawnDeskProp();
+    }
+  }
+
+  for (let i = fallingBricks.length - 1; i >= 0; i--) {
+    fallingBricks[i].y += 520 * dt;
+    fallingBricks[i].life -= dt;
+    if (fallingBricks[i].life <= 0) fallingBricks.splice(i, 1);
+  }
+
+  const minX = DESK.x + 32, maxX = DESK.x + DESK.w - 32;
+  const minY = DESK.y + 36, maxY = DESK.y + DESK.h - 32;
+  for (const p of props) {
+    p.wobble += dt * (p.kind === "clock" ? 18 : 4);
+    p.flash = Math.max(0, p.flash - dt * 6);
+
+    if (p.kind === "clock") {
+      const dx = p.x - pointer.x;
+      const dy = p.y - pointer.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 1 && d < 160) {
+        p.vx += (dx / d) * 350 * dt;
+        p.vy += (dy / d) * 350 * dt;
+      }
+      if (Math.hypot(p.vx, p.vy) > 148) {
+        p.vx *= 0.92;
+        p.vy *= 0.92;
+      }
+    }
+
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    if (p.x + p.r > 606 && p.y - p.r < 198) {
+      if (p.x < 606) {
+        p.x = 606 - p.r;
+        p.vx = -Math.abs(p.vx || 65);
+      } else {
+        p.y = 198 + p.r;
+        p.vy = Math.abs(p.vy || 65);
+      }
+    }
+    if (p.x < minX || p.x > maxX) {
+      p.vx *= -1;
+      p.x = Math.max(minX, Math.min(maxX, p.x));
+    }
+    if (p.y < minY || p.y > maxY) {
+      p.vy *= -1;
+      p.y = Math.max(minY, Math.min(maxY, p.y));
+    }
+  }
+
+  for (let i = 0; i < props.length; i++) {
+    for (let j = i + 1; j < props.length; j++) {
+      const a = props[i], b = props[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 0.1;
+      const minDist = a.r + b.r + 8;
+      if (dist < minDist) {
+        const push = (minDist - dist) * 0.5;
+        const nx = dx / dist, ny = dy / dist;
+        a.x = Math.max(minX, Math.min(maxX, a.x - nx * push));
+        a.y = Math.max(minY, Math.min(maxY, a.y - ny * push));
+        b.x = Math.max(minX, Math.min(maxX, b.x + nx * push));
+        b.y = Math.max(minY, Math.min(maxY, b.y + ny * push));
+      }
+    }
+  }
+
+  for (let i = shards.length - 1; i >= 0; i--) {
+    const s = shards[i];
+    s.life -= dt;
+    s.vx *= Math.pow(0.02, dt);
+    s.vy *= Math.pow(0.02, dt);
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+    if (s.life <= 0) shards.splice(i, 1);
+  }
+  for (let i = deskMarks.length - 1; i >= 0; i--) {
+    deskMarks[i].life -= dt;
+    if (deskMarks[i].life <= 0) deskMarks.splice(i, 1);
+  }
+  for (let i = zaps.length - 1; i >= 0; i--) {
+    zaps[i].life -= dt;
+    if (zaps[i].life <= 0) zaps.splice(i, 1);
+  }
+
+  // Coin Bounce + Shop-Vac Full-Desk Vacuum!
+  const scoopR = st.vacLv > 0 ? 900 : 70 + (counts.sledge_head || 0) * 14;
+  for (let i = coins.length - 1; i >= 0; i--) {
+    const c = coins[i];
+    if (c.z > 0 || c.vz > 0) {
+      c.z += c.vz * dt;
+      c.vz -= 480 * dt;
+      if (c.z <= 0) {
+        c.z = 0;
+        c.vz = Math.abs(c.vz) > 45 ? -c.vz * 0.42 : 0;
+      }
+    }
+    c.vx *= Math.pow(0.04, dt);
+    c.vy *= Math.pow(0.04, dt);
+
+    const targetX = st.vacLv > 0 ? 86 : pointer.x;
+    const targetY = st.vacLv > 0 ? 66 : pointer.y;
+    const dx = targetX - c.x;
+    const dy = targetY - c.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 28) {
+      wallet += c.val;
+      totalEarned += c.val;
+      roundEarned += c.val;
+      playCoinClink();
+      checkMilestones();
+      coins.splice(i, 1);
+      continue;
+    }
+    if (d < scoopR) {
+      const pull = st.vacLv > 0 ? 720 + st.vacLv * 180 : 950;
+      c.vx += (dx / d) * pull * dt;
+      c.vy += (dy / d) * pull * dt;
+    }
+
+    c.x = Math.max(minX, Math.min(maxX, c.x + c.vx * dt));
+    c.y = Math.max(minY, Math.min(maxY, c.y + c.vy * dt));
+  }
+}
+
+function drawWoodenTabletop() {
+  ctx.fillStyle = "#5c3a21";
+  rr(DESK.x, DESK.y, DESK.w, DESK.h, 10);
+  ctx.fill();
+
+  const plankH = DESK.h / 5;
+  for (let i = 0; i < 5; i++) {
+    const py = DESK.y + i * plankH;
+    ctx.fillStyle = i % 2 === 0 ? "#6b4428" : "#5e3b22";
+    ctx.fillRect(DESK.x + 2, py + 1, DESK.w - 4, plankH - 2);
+    ctx.strokeStyle = "#3b2313";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(DESK.x, py);
+    ctx.lineTo(DESK.x + DESK.w, py);
+    ctx.stroke();
+  }
+
+  const lamp = ctx.createRadialGradient(380, 230, 30, 380, 230, 440);
+  lamp.addColorStop(0, "rgba(254, 243, 199, 0.14)");
+  lamp.addColorStop(1, "rgba(15, 8, 4, 0.46)");
+  ctx.fillStyle = lamp;
+  ctx.fillRect(DESK.x, DESK.y, DESK.w, DESK.h);
+
+  // Shop-Vac nozzle visual in top-left corner when unlocked!
+  if ((counts.desk_vacuum || 0) > 0 && scene === "DESK") {
+    ctx.fillStyle = "#0284c7";
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 3;
+    rr(DESK.x + 8, DESK.y + 8, 92, 28, 8);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = '800 11.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText("🧲 吸钱器运转中", DESK.x + 54, DESK.y + 26);
+  }
+
+  ctx.strokeStyle = "#1c1917";
+  ctx.lineWidth = 4;
+  rr(DESK.x, DESK.y, DESK.w, DESK.h, 10);
+  ctx.stroke();
+}
+
+function drawPinnedPaperBill() {
+  const bills = TRUTH.bill_waves || [];
+  const allCleared = waveIdx >= bills.length;
+  const cur = bills[Math.min(waveIdx, bills.length - 1)];
+  if (!cur) return;
+  const quota = currentBillQuota();
+
+  ctx.save();
+  ctx.translate(720, 118);
+  ctx.rotate(0.05);
+
+  ctx.fillStyle = "rgba(0,0,0,0.42)";
+  rr(-92 + 4, -54 + 5, 184, 108, 6);
+  ctx.fill();
+
+  ctx.fillStyle = allCleared ? "#dcfce7" : cur.act === 3 ? "#fee2e2" : cur.act === 2 ? "#ffedd5" : "#fef9c3";
+  ctx.strokeStyle = "#1c1917";
+  ctx.lineWidth = 3;
+  rr(-92, -54, 184, 108, 6);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = allCleared ? "#16a34a" : "#dc2626";
+  ctx.beginPath();
+  ctx.arc(0, -45, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  if (allCleared) {
+    ctx.fillStyle = "#15803d";
+    ctx.font = '800 13px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText(lang === "zh" ? "🏢 不动产产权红本" : "🏢 PROPERTY DEED", 0, -20);
+    ctx.fillStyle = "#1c1917";
+    ctx.font = '800 15px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.fillText(lang === "zh" ? "整栋楼业主 · 0负债" : "100% DEBT FREE", 0, 5);
+    ctx.fillStyle = "#15803d";
+    ctx.font = '700 11.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.fillText(lang === "zh" ? "✅ 十张账单全部结清！" : "✅ All 10 Bills Cleared!", 0, 29);
+    ctx.restore();
+    return;
+  }
+
+  ctx.fillStyle = "#991b1b";
+  ctx.font = '800 11.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.textAlign = "center";
+  ctx.fillText(lang === "zh" ? cur.name_zh : cur.name_en, 0, -23, 170);
+
+  ctx.fillStyle = "#1c1917";
+  ctx.font = '800 16px "Segoe UI", sans-serif';
+  ctx.fillText(`${fmt(totalEarned)} / ${fmt(quota)}`, 0, 2);
+
+  const rem = Math.max(0, cur.due_round - roundNo + (scene === "DESK" ? 1 : 0));
+  ctx.fillStyle = totalEarned >= quota ? "#15803d" : rem <= 1 ? "#dc2626" : "#57534e";
+  ctx.font = '700 11.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.fillText(
+    totalEarned >= quota
+      ? (lang === "zh" ? "✅ 钱已够！收工即盖章结清" : "✅ Funded! Ready to Pay")
+      : (lang === "zh" ? `⚠️ 剩 ${rem} 轮上门 (${waveIdx + 1}/${bills.length}单)` : `⚠️ Due in ${rem} Rnds (${waveIdx + 1}/${bills.length})`),
+    0,
+    28
+  );
+  ctx.restore();
+}
+
+function drawPropEntity(p) {
+  ctx.save();
+  ctx.translate(p.x, p.y);
+
+  ctx.fillStyle = "rgba(0,0,0,0.32)";
+  ctx.beginPath();
+  ctx.ellipse(0, p.r * 0.82, p.r * 0.9, p.r * 0.38, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (p.kind === "jar") {
+    ctx.rotate(Math.sin(p.wobble) * 0.06);
+    ctx.fillStyle = p.flash > 0.2 ? "#ffffff" : "#ea580c";
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 2, p.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#dc2626";
+    rr(-12, -p.r - 4, 24, 10, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#fef08a";
+    ctx.font = '800 13px "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText("财", 0, 8);
+  } else if (p.kind === "clock") {
+    const legOff = Math.sin(p.wobble) * 5;
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(-7, p.r - 2); ctx.lineTo(-10, p.r + 7 + legOff);
+    ctx.moveTo(7, p.r - 2); ctx.lineTo(10, p.r + 7 - legOff);
+    ctx.stroke();
+    ctx.fillStyle = "#facc15";
+    ctx.beginPath();
+    ctx.arc(-11, -p.r + 2, 6, 0, Math.PI * 2);
+    ctx.arc(11, -p.r + 2, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = p.flash > 0.2 ? "#ffffff" : "#0284c7";
+    ctx.beginPath();
+    ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(0, 0, p.r - 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, 0); ctx.lineTo(0, -8);
+    ctx.moveTo(0, 0); ctx.lineTo(7, 2);
+    ctx.stroke();
+  } else if (p.kind === "tv") {
+    ctx.fillStyle = p.flash > 0.2 ? "#ffffff" : "#44403c";
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 3.2;
+    rr(-p.r, -p.r * 0.82, p.r * 2, p.r * 1.64, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = p.cracked ? "#1e293b" : "#38bdf8";
+    rr(-p.r + 5, -p.r * 0.82 + 5, p.r * 2 - 15, p.r * 1.64 - 10, 3);
+    ctx.fill();
+    ctx.stroke();
+  } else if (p.kind === "jade") {
+    // Act II Emerald Jade Cabbage!
+    ctx.fillStyle = p.flash > 0.2 ? "#ffffff" : "#10b981";
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, -4, p.r * 0.88, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#ecfdf5";
+    rr(-10, 4, 20, 14, 5);
+    ctx.fill();
+    ctx.stroke();
+  } else if (p.kind === "diamond_safe") {
+    // Act III Boss Diamond Safe!
+    ctx.fillStyle = p.flash > 0.2 ? "#ffffff" : "#1e1b4b";
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 3.5;
+    rr(-p.r, -p.r * 0.85, p.r * 2, p.r * 1.7, 7);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#fde047";
+    ctx.beginPath();
+    ctx.arc(0, 0, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = p.flash > 0.2 ? "#ffffff" : "#1c1917";
+    ctx.strokeStyle = "#facc15";
+    ctx.lineWidth = 3;
+    rr(-p.r, -p.r * 0.72, p.r * 2, p.r * 1.44, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#facc15";
+    ctx.font = '800 14px "Segoe UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText("$$$", 0, 5);
+  }
+
+  if (p.maxHp > 1) {
+    ctx.fillStyle = "#1c1917";
+    ctx.fillRect(-18, -p.r - 12, 36, 5);
+    ctx.fillStyle = "#facc15";
+    ctx.fillRect(-18, -p.r - 12, (36 * Math.max(0, p.hp)) / p.maxHp, 5);
+  }
+  ctx.restore();
+}
+
+function drawCartoonHandAndHammer(x, y) {
+  const st = calcStats();
+  const tired = stamina <= 4 && scene === "DESK";
+  const jx = tired ? (Math.random() - 0.5) * 4 : 0;
+  const jy = tired ? (Math.random() - 0.5) * 4 : 0;
+
+  ctx.save();
+  if (scene === "DESK") {
+    ctx.strokeStyle = hammerType === "pick" ? "rgba(244, 63, 94, 0.7)" : "rgba(254, 240, 138, 0.55)";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 5]);
+    ctx.beginPath();
+    ctx.arc(x, y, st.hammerRadius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  ctx.translate(x + 36 + jx, y + 32 + jy);
+  const swingAngle = hammerSwingAnim > 0 ? -0.68 + (1 - hammerSwingAnim) * 0.98 : -0.22;
+  ctx.rotate(swingAngle);
+
+  // Handle
+  ctx.fillStyle = hammerType === "pan" ? "#292524" : "#b45309";
+  ctx.strokeStyle = "#1c1917";
+  ctx.lineWidth = 3;
+  rr(-44, -6, 64, 12, 5);
+  ctx.fill();
+  ctx.stroke();
+
+  // Weapon Head: Balanced Sledge vs Crit Pickaxe vs Giant Cast-Iron Frying Pan!
+  ctx.save();
+  ctx.translate(-42, 0);
+  if (hammerType === "pan") {
+    ctx.fillStyle = "#1c1917";
+    ctx.strokeStyle = "#57534e";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(-8, 0, 26, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#fde047";
+    ctx.beginPath();
+    ctx.arc(-8, 0, 8, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (hammerType === "pick") {
+    ctx.fillStyle = "#e11d48";
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(10, -28);
+    ctx.lineTo(-18, 0);
+    ctx.lineTo(10, 28);
+    ctx.lineTo(0, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    const sc = 1 + Math.min(0.5, (counts.sledge_head || 0) * 0.12);
+    ctx.scale(sc, sc);
+    ctx.fillStyle = goldRings >= 3 ? "#eab308" : (counts.car_battery || 0) > 0 ? "#0284c7" : "#57534e";
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 3;
+    rr(-16, -24, 32, 48, 5);
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Cartoon Hand
+  ctx.fillStyle = "#fdba74";
+  ctx.strokeStyle = "#1c1917";
+  ctx.lineWidth = 3;
+  rr(-4, -15, 28, 30, 10);
+  ctx.fill();
+  ctx.stroke();
+
+  // Legacy Gold Rings, Rolex & Jade Thumb Ring!
+  if (goldRings >= 1) {
+    ctx.fillStyle = "#facc15";
+    ctx.beginPath();
+    ctx.arc(4, -14, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  if (goldRings >= 2) {
+    ctx.fillStyle = "#facc15";
+    rr(20, -13, 10, 26, 3);
+    ctx.fill();
+    ctx.stroke();
+  }
+  if (goldRings >= 3) {
+    ctx.fillStyle = "#10b981";
+    ctx.beginPath();
+    ctx.arc(-2, 12, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  if (tired) {
+    ctx.fillStyle = "#38bdf8";
+    ctx.beginPath();
+    ctx.arc(16, -24, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function renderTopHud() {
+  ctx.fillStyle = "#170e09";
+  rr(16, 8, 808, 42, 8);
+  ctx.fill();
+  ctx.strokeStyle = "#44403c";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.fillStyle = "#4ade80";
+  ctx.font = '800 20px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.textAlign = "left";
+  ctx.fillText(fmt(wallet), 28, 35);
+
+  const actNo = waveIdx >= 7 ? 3 : waveIdx >= 4 ? 2 : 1;
+  const info = lang === "zh"
+    ? `第${actNo}幕 · 第${roundNo}轮  |  💍金饰×${goldRings} (倍率×${ringMult.toFixed(2)})`
+    : `Act ${actNo} · Rnd ${roundNo}  |  💍x${goldRings} (x${ringMult.toFixed(2)})`;
+  ctx.fillStyle = "#fde68a";
+  ctx.font = '700 12.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.fillText(info, 165, 34);
+
+  const modalOpen = netEarned() >= TRUTH.milestones.full_clear && waveIdx >= (TRUTH.bill_waves?.length || 10) && !fullVictoryDismissed;
+  if (scene === "DESK" && !modalOpen) {
+    ctx.fillStyle = "#78350f";
+    rr(REST_EARLY_BTN.x, REST_EARLY_BTN.y, REST_EARLY_BTN.w, REST_EARLY_BTN.h, 6);
+    ctx.fill();
+    ctx.strokeStyle = "#f59e0b";
+    ctx.stroke();
+    ctx.fillStyle = "#fef3c7";
+    ctx.font = '700 12.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText(
+      lang === "zh" ? "☕ 歇手进小卖部" : "☕ SHOP / GEAR",
+      REST_EARLY_BTN.x + REST_EARLY_BTN.w / 2,
+      REST_EARLY_BTN.y + 20
+    );
+  }
+
+  // Mute Button
+  ctx.fillStyle = "#292524";
+  rr(MUTE_BTN.x, MUTE_BTN.y, MUTE_BTN.w, MUTE_BTN.h, 6);
+  ctx.fill();
+  ctx.fillStyle = "#e7e5e4";
+  ctx.font = '700 14px "Segoe UI", sans-serif';
+  ctx.textAlign = "center";
+  ctx.fillText(muted ? "🔇" : "🔊", MUTE_BTN.x + MUTE_BTN.w / 2, MUTE_BTN.y + 21);
+
+  // Lang Toggle
+  ctx.fillStyle = "#292524";
+  rr(LANG_BTN.x, LANG_BTN.y, LANG_BTN.w, LANG_BTN.h, 6);
+  ctx.fill();
+  ctx.fillStyle = "#e7e5e4";
+  ctx.font = '700 12px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.fillText("中文/EN", LANG_BTN.x + LANG_BTN.w / 2, LANG_BTN.y + 20);
+}
+
+function renderShopScene() {
+  drawWoodenTabletop();
+  ctx.fillStyle = "rgba(20, 12, 8, 0.88)";
+  rr(DESK.x, DESK.y, DESK.w, DESK.h, 10);
+  ctx.fill();
+
+  // Shop Tabs + Big Wang Loan Button!
+  ctx.fillStyle = shopPage === 0 ? "#f59e0b" : "#292524";
+  rr(SHOP_TAB_0.x, SHOP_TAB_0.y, SHOP_TAB_0.w, SHOP_TAB_0.h, 7);
+  ctx.fill();
+  ctx.fillStyle = shopPage === 0 ? "#1c1917" : "#d6d3d1";
+  ctx.font = '800 13px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.textAlign = "center";
+  ctx.fillText(lang === "zh" ? "🛠 基础狠活 (1~6)" : "🛠 Core Gear (1-6)", SHOP_TAB_0.x + SHOP_TAB_0.w / 2, SHOP_TAB_0.y + 22);
+
+  ctx.fillStyle = shopPage === 1 ? "#f59e0b" : "#292524";
+  rr(SHOP_TAB_1.x, SHOP_TAB_1.y, SHOP_TAB_1.w, SHOP_TAB_1.h, 7);
+  ctx.fill();
+  ctx.fillStyle = shopPage === 1 ? "#1c1917" : "#fde047";
+  ctx.fillText(lang === "zh" ? "🍳 换武器架 & 终极神器" : "🍳 Weapons & Late Gear", SHOP_TAB_1.x + SHOP_TAB_1.w / 2, SHOP_TAB_1.y + 22);
+
+  ctx.fillStyle = activeLoanDebt > 0 ? "#44403c" : "#b91c1c";
+  rr(LOAN_BTN.x, LOAN_BTN.y, LOAN_BTN.w, LOAN_BTN.h, 7);
+  ctx.fill();
+  ctx.fillStyle = "#fef2f2";
+  ctx.font = '700 12.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.fillText(
+    activeLoanDebt > 0
+      ? (lang === "zh" ? `💸 欠老王 ${fmt(activeLoanDebt)}` : `💸 Owe Loan ${fmt(activeLoanDebt)}`)
+      : (lang === "zh" ? "💸 找老王借高利贷救急!" : "💸 Take Loan Shark Cash!"),
+    LOAN_BTN.x + LOAN_BTN.w / 2,
+    LOAN_BTN.y + 22
+  );
+
+  for (const card of getShopCardsForPage(shopPage)) {
+    const u = card.u;
+    const lv = counts[u.id] || 0;
+    const cost = costOf(u);
+    const ok = wallet >= cost;
+
+    ctx.fillStyle = ok ? "#3f2615" : "#1c130d";
+    rr(card.x, card.y, card.w, card.h, 10);
+    ctx.fill();
+    ctx.strokeStyle = ok ? "#facc15" : "#44403c";
+    ctx.lineWidth = ok ? 2.4 : 1.4;
+    ctx.stroke();
+
+    ctx.font = '800 15.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.fillStyle = ok ? "#fef9c3" : "#a8a29e";
+    ctx.textAlign = "left";
+    ctx.fillText(`${u.icon} ${lang === "zh" ? u.name_zh : u.name_en}`, card.x + 12, card.y + 30);
+
+    ctx.fillStyle = "#a8a29e";
+    ctx.font = '700 12px "Segoe UI", sans-serif';
+    ctx.textAlign = "right";
+    ctx.fillText(`Lv.${lv}`, card.x + card.w - 12, card.y + 30);
+
+    const rawDesc = lang === "zh" ? u.desc_zh : u.desc_en;
+    const parts = rawDesc.includes("·") ? rawDesc.split("·") : [rawDesc];
+    ctx.fillStyle = ok ? "#e7e5e4" : "#a8a29e";
+    ctx.font = '600 12px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "left";
+    ctx.fillText(parts[0].trim(), card.x + 12, card.y + 53, card.w - 24);
+    if (parts[1]) {
+      ctx.fillStyle = ok ? "#fde68a" : "#cbd5e1";
+      ctx.fillText(parts.slice(1).join("·").trim(), card.x + 12, card.y + 71, card.w - 24);
+    }
+
+    ctx.fillStyle = ok ? "#16a34a" : "#292524";
+    rr(card.x + 12, card.y + 84, card.w - 24, 32, 6);
+    ctx.fill();
+    ctx.fillStyle = ok ? "#ffffff" : "#78716c";
+    ctx.font = '800 13.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText(ok ? (lang === "zh" ? `购买 ${fmt(cost)}` : `BUY ${fmt(cost)}`) : fmt(cost), card.x + card.w / 2, card.y + 105);
+  }
+
+  // Page 1 Weapon Switch Rack!
+  if (shopPage === 1) {
+    for (const hb of HAMMER_BTNS) {
+      const eq = hammerType === hb.id;
+      ctx.fillStyle = eq ? "#14532d" : "#1c1917";
+      rr(hb.x, hb.y, hb.w, hb.h, 10);
+      ctx.fill();
+      ctx.strokeStyle = eq ? "#4ade80" : "#57534e";
+      ctx.lineWidth = eq ? 2.8 : 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = "#fef9c3";
+      ctx.font = '800 16px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+      ctx.textAlign = "center";
+      ctx.fillText(lang === "zh" ? hb.nameZh : hb.nameEn, hb.x + hb.w / 2, hb.y + 34);
+
+      ctx.fillStyle = eq ? "#86efac" : "#a8a29e";
+      ctx.font = '600 12.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+      ctx.fillText(hb.descZh, hb.x + hb.w / 2, hb.y + 60);
+
+      ctx.fillStyle = eq ? "#4ade80" : "#78716c";
+      ctx.font = '800 12px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+      ctx.fillText(eq ? "✅ 当前握持中" : "点击免费换装", hb.x + hb.w / 2, hb.y + 83);
+    }
+  }
+
+  ctx.fillStyle = "#f59e0b";
+  rr(NEXT_ROUND_BTN.x, NEXT_ROUND_BTN.y, NEXT_ROUND_BTN.w, NEXT_ROUND_BTN.h, 12);
+  ctx.fill();
+  ctx.strokeStyle = "#1c1917";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = "#1c1917";
+  ctx.font = '800 17px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.textAlign = "center";
+  ctx.fillText(
+    lang === "zh" ? `🔨 手缓过来了！第 ${roundNo} 轮开砸 (空格)` : `🔨 SWING ROUND #${roundNo} (SPACE)`,
+    NEXT_ROUND_BTN.x + NEXT_ROUND_BTN.w / 2,
+    NEXT_ROUND_BTN.y + 32
+  );
+}
+
+function renderShuffleScene() {
+  drawWoodenTabletop();
+  ctx.fillStyle = "rgba(24, 10, 8, 0.78)";
+  rr(DESK.x, DESK.y, DESK.w, DESK.h, 10);
+  ctx.fill();
+
+  const bills = TRUTH.bill_waves || [];
+  const curBill = bills[Math.min(waveIdx, bills.length - 1)] || { name_zh: "催缴单" };
+  const shortBy = Math.max(0, currentBillQuota() - totalEarned);
+
+  ctx.fillStyle = "#fca5a5";
+  ctx.font = '800 22px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.textAlign = "center";
+  ctx.fillText(
+    lang === "zh" ? `🚨 催债拍门！【${curBill.name_zh}】差额 ${fmt(shortBy)}` : `🚨 COLLECTOR KNOCKING! Short by ${fmt(shortBy)}`,
+    W / 2,
+    108
+  );
+
+  ctx.fillStyle = "#fef08a";
+  ctx.font = '700 15px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  const promptTxt = shufflePhase === "REVEAL"
+    ? (lang === "zh" ? "👀 盯紧中间这颗【救命金豆】！马上扣碗洗牌！" : "👀 WATCH THE GOLD BEAN!")
+    : shufflePhase === "MIXING"
+    ? (lang === "zh" ? "🌀 盯住它的位置别眨眼……" : "🌀 FOLLOW THAT BOWL...")
+    : shufflePhase === "PICK"
+    ? (lang === "zh" ? "👆 点开藏金豆的那只粗陶碗！猜中赢大钱宽限！" : "👆 CLICK THE BOWL HIDING THE BEAN!")
+    : shuffleResultText;
+  ctx.fillText(promptTxt, W / 2, 148);
+
+  for (const b of bowls) {
+    const by = 278;
+    if (b.hasBean && b.lifted > 0.08) {
+      ctx.fillStyle = "#facc15";
+      ctx.strokeStyle = "#1c1917";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(b.x, by + 6, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    const liftY = by - b.lifted * 58;
+    ctx.fillStyle = "#c2410c";
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(b.x, liftY + 14, 52, Math.PI, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#9a3412";
+    rr(b.x - 18, liftY - 44, 36, 10, 3);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = "#7c2d12";
+  rr(BANKRUPT_DIRECT_BTN.x, BANKRUPT_DIRECT_BTN.y, BANKRUPT_DIRECT_BTN.w, BANKRUPT_DIRECT_BTN.h, 10);
+  ctx.fill();
+  ctx.strokeStyle = "#facc15";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = "#fef08a";
+  ctx.font = '800 14px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+  ctx.textAlign = "center";
+  ctx.fillText(
+    lang === "zh" ? "💍 认栽破产 · 戴大金戒重开 (×1.35)" : "💍 BANKRUPT FOR GOLD RING (x1.35)",
+    BANKRUPT_DIRECT_BTN.x + BANKRUPT_DIRECT_BTN.w / 2,
+    BANKRUPT_DIRECT_BTN.y + 27
+  );
+}
+
+let lastTs = performance.now();
+function renderFrame(now) {
+  const dt = Math.min(0.1, (now - lastTs) / 1000);
+  lastTs = now;
+
+  if (toastTimer > 0) toastTimer = Math.max(0, toastTimer - dt);
+  if (scene === "DESK") stepDesk(dt);
+  else if (scene === "SHUFFLE") stepShuffle(dt);
+
+  const jState = juice.step(dt);
+
+  const modalOpen = netEarned() >= TRUTH.milestones.full_clear && waveIdx >= (TRUTH.bill_waves?.length || 10) && !fullVictoryDismissed;
+  const isTouchLike = (window.innerWidth || 840) < 560 || (window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+  const desiredCursor = scene === "DESK" && !modalOpen && !isTouchLike ? "none" : "pointer";
+  if (canvas.style.cursor !== desiredCursor) canvas.style.cursor = desiredCursor;
+
+  ctx.fillStyle = "#22150e";
+  ctx.fillRect(0, 0, W, H);
+
+  renderTopHud();
+
+  if (scene === "DESK") {
+    ctx.save();
+    ctx.translate(jState.offsetX, jState.offsetY);
+    drawWoodenTabletop();
+
+    if (chandelierFlash > 0) {
+      ctx.fillStyle = `rgba(254, 240, 138, ${chandelierFlash * 0.35})`;
+      ctx.fillRect(DESK.x, DESK.y, DESK.w, DESK.h);
+    }
+
+    for (const dm of deskMarks) {
+      ctx.strokeStyle = `rgba(254, 243, 199, ${Math.min(0.45, dm.life * 0.2)})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(dm.x, dm.y, 12, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    for (const s of shards) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, s.life);
+      ctx.translate(s.x, s.y);
+      ctx.rotate(s.rot);
+      ctx.fillStyle = s.col;
+      ctx.strokeStyle = "#1c1917";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(-s.size, -s.size * 0.5);
+      ctx.lineTo(s.size, -s.size * 0.3);
+      ctx.lineTo(0, s.size);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    props.sort((a, b) => a.y - b.y);
+    for (const p of props) drawPropEntity(p);
+
+    for (const c of coins) {
+      ctx.fillStyle = "rgba(0,0,0,0.28)";
+      ctx.beginPath();
+      ctx.ellipse(c.x, c.y + 3, 6, 3, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const cy = c.y - c.z;
+      if (c.bill) {
+        ctx.fillStyle = "#4ade80";
+        ctx.strokeStyle = "#14532d";
+        ctx.lineWidth = 1.8;
+        rr(c.x - 9, cy - 5, 18, 10, 2);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = "#facc15";
+        ctx.strokeStyle = "#854d0e";
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(c.x, cy, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    for (const z of zaps) {
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(z.x1, z.y1);
+      ctx.lineTo((z.x1 + z.x2) / 2 + (Math.random() - 0.5) * 20, (z.y1 + z.y2) / 2 + (Math.random() - 0.5) * 20);
+      ctx.lineTo(z.x2, z.y2);
+      ctx.stroke();
+    }
+
+    for (const fb of fallingBricks) {
+      ctx.fillStyle = "#b91c1c";
+      ctx.strokeStyle = "#1c1917";
+      ctx.lineWidth = 2.5;
+      rr(fb.x - 14, fb.y - 9, 28, 18, 3);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    drawPinnedPaperBill();
+    if (!modalOpen) drawCartoonHandAndHammer(pointer.x, pointer.y);
+    ctx.restore();
+
+    if (!modalOpen) juice.render(ctx);
+
+    const maxSt = maxStamina();
+    const stPct = Math.max(0, stamina / maxSt);
+    ctx.fillStyle = "#170e09";
+    rr(16, 448, 808, 42, 8);
+    ctx.fill();
+    ctx.strokeStyle = "#44403c";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    if (stPct > 0) {
+      ctx.fillStyle = stPct <= 0.25 ? "#dc2626" : "#d97706";
+      rr(20, 452, 800 * stPct, 34, 6);
+      ctx.fill();
+    }
+
+    const coffeeHint = (counts.iced_coffee || 0) > 0
+      ? (isTouchLike ? "· 按住连砸" : "· 按住左键连砸")
+      : (isTouchLike ? "· 点器物抡锤" : "· 点左键抡锤");
+    const barLabel = lang === "zh"
+      ? `💪 手腕耐力: ${stamina}/${maxSt}锤 ${coffeeHint}  |  买楼进度 ${(Math.min(100, (netEarned() / TRUTH.milestones.full_clear) * 100)).toFixed(1)}%`
+      : `💪 STAMINA: ${stamina}/${maxSt} Swings  |  Buyout ${(Math.min(100, (netEarned() / TRUTH.milestones.full_clear) * 100)).toFixed(1)}%`;
+
+    ctx.save();
+    ctx.font = '800 14.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "#170e09";
+    ctx.strokeText(barLabel, W / 2, 474);
+    ctx.fillStyle = "#fef9c3";
+    ctx.fillText(barLabel, W / 2, 474);
+    ctx.restore();
+
+    if (!interacted) {
+      ctx.fillStyle = "rgba(23, 14, 9, 0.9)";
+      rr(205, 224, 430, 48, 24);
+      ctx.fill();
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.fillStyle = "#fef9c3";
+      ctx.font = '800 16px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+      ctx.textAlign = "center";
+      ctx.fillText(
+        lang === "zh"
+          ? (isTouchLike ? "🔨 点按瓦罐或闹钟「一锤砸碎」！" : "🔨 对准瓦罐或闹钟点左键「一锤砸碎」！")
+          : "🔨 TAP OR CLICK JARS & CLOCKS TO SMASH!",
+        W / 2,
+        254
+      );
+    }
+  } else if (scene === "SHOP") {
+    renderShopScene();
+  } else {
+    renderShuffleScene();
+  }
+
+  if (toastTimer > 0 && toastMsg && !modalOpen) {
+    const ty = scene === "DESK" ? 404 : 382;
+    const tx = scene === "DESK" ? 30 : 125;
+    const tw = scene === "DESK" ? 560 : 590;
+    ctx.fillStyle = "rgba(23, 14, 9, 0.95)";
+    rr(tx, ty, tw, 30, 15);
+    ctx.fill();
+    ctx.strokeStyle = "#facc15";
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.fillStyle = "#fef08a";
+    ctx.font = '700 12.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText(toastMsg, tx + tw / 2, ty + 20, tw - 24);
+  }
+
+  // Grand Act-III Full Victory Share Card ($88,000,000 Building Buyout & All 10 Bills Paid!)
+  if (netEarned() >= TRUTH.milestones.full_clear && waveIdx >= (TRUTH.bill_waves?.length || 10) && !fullVictoryDismissed) {
+    const acc = totalSwingsAllTime > 0 ? ((totalHitsAllTime / totalSwingsAllTime) * 100).toFixed(1) : "100.0";
+    ctx.fillStyle = "rgba(18, 10, 6, 0.9)";
+    ctx.fillRect(DESK.x, DESK.y, DESK.w, DESK.h);
+    ctx.fillStyle = "#fef9c3";
+    ctx.strokeStyle = "#1c1917";
+    ctx.lineWidth = 4;
+    rr(175, 108, 490, 296, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#15803d";
+    ctx.font = '800 28px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText(lang === "zh" ? "🏢 全款买下整栋楼 · 彻底无债自由！" : "🏢 BUILDING BOUGHT · 100% DEBT FREE!", W / 2, 162);
+
+    ctx.fillStyle = "#1c1917";
+    ctx.font = '700 15px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.fillText(
+      lang === "zh"
+        ? `通关用时 ${Math.round((fullClearSec || 900) / 60)}分${(fullClearSec || 900) % 60}秒  ·  命中率 ${acc}%  ·  种子 #${runSeed}`
+        : `Time: ${fullClearSec || 900}s  ·  Accuracy: ${acc}%  ·  Seed #${runSeed}`,
+      W / 2,
+      208
+    );
+
+    ctx.fillStyle = "#b45309";
+    ctx.fillText(
+      lang === "zh"
+        ? `手戴纯金行头 ${goldRings} 件  ·  累计挥锤 ${totalSwingsAllTime} 下  ·  总资产 ${fmt(totalEarned)}`
+        : `Gold Gear: ${goldRings}  ·  Total Swings: ${totalSwingsAllTime}  ·  Net Worth: ${fmt(totalEarned)}`,
+      W / 2,
+      246
+    );
+
+    ctx.fillStyle = "#57534e";
+    ctx.font = '600 13.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.fillText(
+      lang === "zh" ? "昔日催租房东已成你的看门保安！截图晒出你的通关战报吧！" : "Your former landlord now works the front desk!",
+      W / 2,
+      286
+    );
+
+    ctx.fillStyle = "#16a34a";
+    rr(VICTORY_CONT_BTN.x, VICTORY_CONT_BTN.y, VICTORY_CONT_BTN.w, VICTORY_CONT_BTN.h, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = '800 14.5px "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.fillText(lang === "zh" ? "继续无尽暴砸 ▶" : "ENDLESS MODE ▶", VICTORY_CONT_BTN.x + VICTORY_CONT_BTN.w / 2, VICTORY_CONT_BTN.y + 28);
+
+    ctx.fillStyle = "#f59e0b";
+    rr(NEW_GAME_BTN.x, NEW_GAME_BTN.y, NEW_GAME_BTN.w, NEW_GAME_BTN.h, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#1c1917";
+    ctx.fillText(lang === "zh" ? "🔄 开启新周目速通" : "🔄 NEW RUN", NEW_GAME_BTN.x + NEW_GAME_BTN.w / 2, NEW_GAME_BTN.y + 28);
+  }
+
+  requestAnimationFrame(renderFrame);
+}
+
+// Deterministic Headless QA Fast-Forward Hook (5 in-session steps, ZERO fake day1_retain!)
+globalThis.__GAME_OS_AUTOPLAY__ = function (seconds = 240) {
+  interacted = true;
+  platform.analytics.trackFunnel("first_round_start");
+  let stLeft = maxStamina();
+  for (let s = 0; s < seconds; s++) {
+    elapsedPlaySec += 1;
+    const st = calcStats();
+    const gain = st.coinVal * 3.2 + st.autoDps;
+    wallet += gain;
+    totalEarned += gain;
+    checkMilestones();
+
+    stLeft -= 3;
+    if (stLeft <= 0) {
+      const bills = TRUTH.bill_waves || [];
+      const curBill = bills[waveIdx];
+      if (curBill && roundNo >= curBill.due_round) {
+        if (totalEarned >= currentBillQuota()) {
+          ringMult *= Number(TRUTH.desk_config?.bill_paid_mult ?? 1.12);
+          waveIdx += 1;
+        } else {
+          goldRings += 1;
+          ringMult *= Number(TRUTH.desk_config?.ring_legacy_mult ?? 1.35);
+          roundNo = Math.max(1, curBill.due_round - 1);
+        }
+      }
+      roundNo += 1;
+      let b = true;
+      while (b) {
+        b = false;
+        const avail = TRUTH.upgrades.filter((u) => wallet >= costOf(u));
+        if (avail.length > 0) {
+          avail.sort((x, y) => costOf(x) - costOf(y));
+          buyDeskUpgrade(avail[0], true);
+          b = true;
+        }
+      }
+      stLeft = maxStamina();
+    }
+  }
+  persistState();
+  return platform.analytics.getFunnelLog().length;
+};
+
+platform.boot();
+checkMilestones();
+requestAnimationFrame(renderFrame);
+})();
+</script>
+</body>
+</html>
