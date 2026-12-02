@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Debt Breaker · 碎债清零局</title>
+<title>Debt Breaker</title>
 <style>
 
   * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
@@ -180,12 +180,19 @@ function createPlatformAdapter(options = {}) {
 /**
  * Orca Game OS 程序化视听多巴胺手感母件（juice.mjs · 零外部音频文件 · 零 <audio> 标签）
  *
+ * 声明式能力索引见同目录 `juice-registry.json`：
  * 1. 五声音阶递增合成器（WebAudio Oscillator + Gain，100% 兼容 Orca 聊天窗内嵌预览、CrazyGames 与 Steam）；
- * 2. 顿帧（Hitstop）与阻尼微震屏（Screen Shake）控制器；
- * 3. 暴击飘字与几何粒子喷射池。
+ * 2. 打击顿帧（Hitstop）与阻尼微震屏（Screen Shake）控制器；
+ * 3. 数字跳字缓动飘字（Eased Popup & Rolling Counter Tween）与几何粒子喷射池。
  */
 
 const PENTATONIC_RATIOS = [1.0, 1.125, 1.25, 1.5, 1.667, 2.0, 2.25, 2.5];
+function tweenCounter(currentValue, targetValue, dt, speed = 14) {
+  const diff = targetValue - currentValue;
+  if (Math.abs(diff) < 0.05) return targetValue;
+  const alpha = 1 - Math.exp(-Math.max(1, speed) * Math.max(0, dt));
+  return currentValue + diff * alpha;
+}
 function createJuiceEngine() {
   let audioCtx = null;
   let comboIndex = 0;
@@ -253,6 +260,10 @@ function createJuiceEngine() {
     });
   }
 
+  function triggerHitstop(hitstopSec = 0.03) {
+    hitstopRemaining = Math.max(hitstopRemaining, hitstopSec);
+  }
+
   function triggerShake(magnitude = 4, hitstopSec = 0.025) {
     shakeMag = Math.max(shakeMag, magnitude);
     hitstopRemaining = Math.max(hitstopRemaining, hitstopSec);
@@ -276,7 +287,7 @@ function createJuiceEngine() {
   }
 
   function spawnPopup(x, y, text, color = "#fde047") {
-    popups.push({ x, y, text, color, life: 0.75, maxLife: 0.75 });
+    popups.push({ x, y, startY: y, text, color, life: 0.75, maxLife: 0.75 });
   }
 
   function step(dt) {
@@ -303,8 +314,13 @@ function createJuiceEngine() {
     for (let i = popups.length - 1; i >= 0; i--) {
       const pop = popups[i];
       pop.life -= dt;
-      if (pop.life <= 0) popups.splice(i, 1);
-      else pop.y -= 34 * dt;
+      if (pop.life <= 0) {
+        popups.splice(i, 1);
+      } else {
+        const progress = 1 - pop.life / pop.maxLife;
+        const easeOutCubic = 1 - Math.pow(1 - progress, 3);
+        pop.y = pop.startY - easeOutCubic * 28;
+      }
     }
     return { pausedByHitstop: false, offsetX, offsetY };
   }
@@ -316,16 +332,28 @@ function createJuiceEngine() {
       ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
     }
     for (const pop of popups) {
-      ctx.globalAlpha = Math.max(0, pop.life / pop.maxLife);
+      const ratio = Math.max(0, pop.life / pop.maxLife);
+      const scale = ratio > 0.8 ? 1 + (1 - ratio) * 1.1 : 1;
+      ctx.globalAlpha = ratio;
       ctx.fillStyle = pop.color;
-      ctx.font = "700 14px system-ui, sans-serif";
+      ctx.font = `700 ${Math.round(14 * scale)}px system-ui, sans-serif`;
       ctx.textAlign = "center";
       ctx.fillText(pop.text, pop.x, pop.y);
     }
     ctx.globalAlpha = 1;
   }
 
-  return { playPickup, playUpgrade, triggerShake, spawnBurst, spawnPopup, step, render };
+  return {
+    playPickup,
+    playUpgrade,
+    triggerHitstop,
+    triggerShake,
+    spawnBurst,
+    spawnPopup,
+    tweenCounter,
+    step,
+    render,
+  };
 }
 
 
@@ -463,7 +491,8 @@ function playCoinClink() {
 
 // --- Persistent Full-Run State (3-Act, 10-Bill, 20-30 Min MVP!) ---
 const saved = platform.storage.get("save_v5_mvp", null);
-let lang = saved?.lang || "zh";
+const browserIsZh = typeof navigator !== "undefined" && String(navigator.language || "").toLowerCase().startsWith("zh");
+let lang = saved?.lang || (browserIsZh ? "zh" : "en");
 muted = Boolean(saved?.muted || false);
 let wallet = Number(saved?.wallet || 0);
 let totalEarned = Number(saved?.totalEarned || 0);
@@ -1109,8 +1138,23 @@ function getShopCardsForPage(page) {
 const canvas = globalThis.__WX_MAIN_CANVAS__ || document.getElementById("game-canvas");
 const ctx = canvas.getContext("2d");
 
+const stageEl = typeof document !== "undefined" ? document.querySelector(".canvas-stage") : null;
 function syncDpr() {
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (stageEl && typeof window !== "undefined") {
+    const vw = window.innerWidth || W;
+    const vh = window.innerHeight || H;
+    if (vw >= 880 && vh >= 500) {
+      const targetW = Math.max(640, Math.floor(Math.min(vw - 16, (vh - 20) * (W / H))));
+      stageEl.style.maxWidth = targetW + "px";
+      const actualH = Math.round(targetW * (H / W)) + 8;
+      stageEl.style.paddingTop = Math.max(4, Math.floor((vh - actualH) / 2)) + "px";
+    } else {
+      stageEl.style.maxWidth = "840px";
+      stageEl.style.paddingTop = "4px";
+    }
+  }
+  const cssW = canvas.getBoundingClientRect ? (canvas.getBoundingClientRect().width || W) : W;
+  const dpr = Math.min(2, Math.max(window.devicePixelRatio || 1, cssW / W));
   if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
     canvas.width = Math.round(W * dpr);
     canvas.height = Math.round(H * dpr);
